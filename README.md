@@ -14,12 +14,4 @@ Only the detected technologies and their versions, to the Manicode prompts API. 
 
 ## API key
 
-The plugin reads `MANICODE_REGISTRY_API_KEY` from its environment. Set it in the `env` block of the repo's gitignored `.claude/settings.local.json`:
-
-```json
-{
-  "env": {
-    "MANICODE_REGISTRY_API_KEY": "<demo key>"
-  }
-}
-```
+The plugin uses the key saved in `~/.config/forge/api-key` by `forge install-plugin`. If `MANICODE_REGISTRY_API_KEY` is set, it uses that instead.
