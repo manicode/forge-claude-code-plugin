@@ -8,6 +8,36 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 
+// repo-root.js
+var require_repo_root = __commonJS({
+  "repo-root.js"(exports2, module2) {
+    var { execFileSync } = require("child_process");
+    var UntrustedRepoError = class extends Error {
+    };
+    function repoRoot() {
+      try {
+        return execFileSync("git", ["rev-parse", "--show-toplevel"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"]
+        }).trim();
+      } catch (error) {
+        if (error.code === "ENOENT") throw new Error("git not found", { cause: error });
+        const stderr = error.stderr ?? "";
+        const untrusted = /dubious ownership in repository at '(.+)'/.exec(stderr);
+        if (untrusted) {
+          const [, dir] = untrusted;
+          throw new UntrustedRepoError(
+            `git won't run in ${dir} because another user owns it; to trust it, run: git config --global --add safe.directory ${dir}`
+          );
+        }
+        const [reason] = stderr.replace(/^fatal: /, "").split("\n");
+        throw new Error(reason || error.message, { cause: error });
+      }
+    }
+    module2.exports = { repoRoot, UntrustedRepoError };
+  }
+});
+
 // list-files.js
 var require_list_files = __commonJS({
   "list-files.js"(exports2, module2) {
@@ -122,51 +152,83 @@ var require_detect_stack = __commonJS({
   }
 });
 
-// state.js
-var require_state = __commonJS({
-  "state.js"(exports2, module2) {
-    var { execFileSync } = require("child_process");
-    var { writeFileSync, mkdirSync } = require("fs");
-    var { join, dirname } = require("path");
-    var { detectStack } = require_detect_stack();
-    function repoRoot() {
-      return execFileSync("git", ["rev-parse", "--show-toplevel"], {
-        encoding: "utf8"
-      }).trim();
+// api-key.js
+var require_api_key = __commonJS({
+  "api-key.js"(exports2, module2) {
+    var { spawnSync } = require("node:child_process");
+    var { chmodSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } = require("node:fs");
+    var { homedir } = require("node:os");
+    var { dirname, join } = require("node:path");
+    var API_KEY_VAR = "MANICODE_REGISTRY_API_KEY";
+    var API_KEY_FILE = "~/.config/forge/api-key";
+    function apiKeyPath() {
+      return join(homedir(), ".config", "forge", "api-key");
     }
-    function detectAndStore() {
-      const root = repoRoot();
-      const state = {
-        stack: detectStack(root),
-        detectedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      const file = join(root, ".forge", "state.json");
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(join(dirname(file), ".gitignore"), "*\n");
-      writeFileSync(file, JSON.stringify(state, null, 2) + "\n");
-      return state;
+    function savedApiKey() {
+      try {
+        return readFileSync(apiKeyPath(), "utf8").trim() || void 0;
+      } catch (error) {
+        if (error.code === "ENOENT") return void 0;
+        throw error;
+      }
     }
-    module2.exports = { detectAndStore, repoRoot };
+    function apiKey() {
+      return process.env[API_KEY_VAR] || savedApiKey();
+    }
+    function saveApiKey(key) {
+      const path = apiKeyPath();
+      mkdirSync(dirname(dirname(path)), { recursive: true });
+      mkdirSync(dirname(path), { recursive: true, mode: 448 });
+      writeFileSync(path, `${key}
+`, { mode: 384 });
+      chmodSync(path, 384);
+    }
+    function terminalAvailable() {
+      try {
+        closeSync(openSync("/dev/tty", "r"));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    var PROMPT_SCRIPT = `
+trap 'stty echo </dev/tty' EXIT
+trap 'exit 130' INT
+printf 'Manicode API key (input hidden): ' >/dev/tty
+stty -echo </dev/tty
+IFS= read -r key </dev/tty
+printf '\\n' >/dev/tty
+printf '%s' "$key"
+`;
+    function askForApiKey() {
+      if (process.env.CI || !terminalAvailable()) return "";
+      const result = spawnSync("sh", ["-c", PROMPT_SCRIPT], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "inherit"]
+      });
+      return result.status === 0 ? result.stdout.trim() : "";
+    }
+    module2.exports = { API_KEY_VAR, API_KEY_FILE, apiKey, askForApiKey, savedApiKey, saveApiKey };
   }
 });
 
 // fetch-prompts.js
 var require_fetch_prompts = __commonJS({
   "fetch-prompts.js"(exports2, module2) {
-    var API_KEY_VAR = "MANICODE_REGISTRY_API_KEY";
+    var { API_KEY_VAR, apiKey } = require_api_key();
     var DEFAULT_REGISTRY_URL = "https://manicode-context-registry.fly.dev";
     async function fetchPrompts(stack) {
       if (stack.length === 0) return [];
       const baseUrl = process.env.MANICODE_REGISTRY_URL || DEFAULT_REGISTRY_URL;
-      const apiKey = process.env[API_KEY_VAR];
-      if (!apiKey) throw new Error(`${API_KEY_VAR} is not set`);
+      const key = apiKey();
+      if (!key) throw new Error(`no API key \u2014 run forge install-plugin, or set ${API_KEY_VAR}`);
       let response;
       try {
         response = await fetch(new URL("/api/prompts", baseUrl), {
           method: "POST",
           headers: {
             Accept: "application/json",
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: `Bearer ${key}`,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({ stack }),
@@ -178,7 +240,7 @@ var require_fetch_prompts = __commonJS({
         });
       }
       if (response.status === 401) {
-        throw new Error(`the registry rejected ${API_KEY_VAR}`);
+        throw new Error("the registry rejected the API key");
       }
       if (!response.ok) {
         throw new Error(
@@ -233,12 +295,14 @@ var require_write_rule_files = __commonJS({
 // sync-prompts.js
 var require_sync_prompts = __commonJS({
   "sync-prompts.js"(exports2, module2) {
-    var { detectAndStore, repoRoot } = require_state();
+    var { repoRoot } = require_repo_root();
+    var { detectStack } = require_detect_stack();
     var { fetchPrompts } = require_fetch_prompts();
     var { writeRuleFiles } = require_write_rule_files();
     async function syncPrompts2() {
-      const prompts = await fetchPrompts(detectAndStore().stack);
-      return writeRuleFiles(repoRoot(), prompts);
+      const root = repoRoot();
+      const prompts = await fetchPrompts(detectStack(root));
+      return writeRuleFiles(root, prompts);
     }
     module2.exports = { syncPrompts: syncPrompts2 };
   }
